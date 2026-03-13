@@ -64,7 +64,7 @@ with st.sidebar:
     # ── Data source ──────────────────────────────────────────────────────────
     st.subheader("📂 Test Articles")
     n_samples = st.slider("# articles to browse", 4, 50, 10)
-    seed = st.number_input("Random seed", value=42, step=1)
+    seed = st.number_input("Random seed", value=1, step=1)
     articles = du.get_random_articles("test", n=n_samples, seed=int(seed))
 
     article_labels = [du.article_display_name(a) for a in articles]
@@ -82,6 +82,11 @@ with st.sidebar:
         st.session_state.pop("masked_result", None)
         st.session_state.pop("syn_result", None)
         st.session_state.pop("ant_result", None)
+        st.session_state.pop("loo_words", None)
+        st.session_state.pop("loo_deltas", None)
+        st.session_state.pop("cum_words", None)
+        st.session_state.pop("cum_probs", None)
+        st.session_state.pop("cum_orig_prob", None)
         st.rerun()
 
     st.divider()
@@ -192,6 +197,11 @@ Combined total: ~129 k rows (75 / 15 / 10 split).
         st.session_state.pop("masked_result", None)
         st.session_state.pop("syn_result", None)
         st.session_state.pop("ant_result", None)
+        st.session_state.pop("loo_words", None)
+        st.session_state.pop("loo_deltas", None)
+        st.session_state.pop("cum_words", None)
+        st.session_state.pop("cum_probs", None)
+        st.session_state.pop("cum_orig_prob", None)
         st.rerun()
 
     with col_gauge:
@@ -265,7 +275,8 @@ Combined total: ~129 k rows (75 / 15 / 10 split).
         total = len(sample)
         for i, (_, row) in enumerate(sample.iterrows()):
             r = mu.analyze_article(str(row["text"]), tokenizer, model)
-            preds.append(0 if r["label"] == "FAKE" else 1)
+            # Dataset convention: 0 = real, 1 = fake
+            preds.append(1 if r["label"] == "FAKE" else 0)
             progress.progress((i + 1) / total, text=f"Evaluating… {i+1}/{total}")
         progress.empty()
 
@@ -328,6 +339,168 @@ with tab_whatif:
             dim_stopwords=filter_stopwords,
         )
         st.markdown(html, unsafe_allow_html=True)
+
+        st.divider()
+
+        # ── Leave-One-Out word importance scan ───────────────────────────────
+        st.markdown("#### 🔎 Leave-One-Out (LOO) Word Importance Scan")
+        st.caption(
+            "Automatically masks each word one at a time, re-runs inference, "
+            "and measures the confidence shift — revealing which specific words "
+            "actually influence the model's decision."
+        )
+        loo_top_n = st.slider(
+            "Max words to scan", 20, 100, 40, step=10, key="loo_top_n",
+            help="Limits the scan to the N most-attended words for speed.",
+        )
+
+        if st.button("▶ Run LOO Scan", type="primary", key="loo_run"):
+            scan_words = _extract_words(article_text, exclude_stopwords=True)
+            # Prioritise by attention weight so we scan content words first
+            token_weight_map: dict[str, float] = {}
+            clean_toks = [vz._clean_token(t) for t in orig_res["tokens"]]
+            for ct, w in zip(clean_toks, weights):
+                low = ct.lower()
+                if low not in token_weight_map:
+                    token_weight_map[low] = float(w)
+            scan_words.sort(
+                key=lambda w: token_weight_map.get(w.lower(), 0), reverse=True
+            )
+            scan_words = scan_words[:loo_top_n]
+
+            orig_fake_prob = orig_res["probs"][
+                next(
+                    i for i, p in enumerate(
+                        mu._resolve_label_map(model).values()
+                    ) if p.upper() == "FAKE"
+                )
+            ]
+
+            progress = st.progress(0, text="Scanning…")
+            loo_words: list[str] = []
+            loo_deltas: list[float] = []
+            for idx, word in enumerate(scan_words):
+                masked_text = mu.mask_word(article_text, word, tokenizer)
+                if masked_text == article_text:
+                    continue  # word not actually present (regex boundary miss)
+                r = mu.analyze_article(masked_text, tokenizer, model)
+                new_fake_prob = r["probs"][
+                    next(
+                        i for i, p in enumerate(
+                            mu._resolve_label_map(model).values()
+                        ) if p.upper() == "FAKE"
+                    )
+                ]
+                loo_words.append(word)
+                loo_deltas.append(new_fake_prob - orig_fake_prob)
+                progress.progress(
+                    (idx + 1) / len(scan_words),
+                    text=f"Scanning… {idx+1}/{len(scan_words)}"
+                )
+            progress.empty()
+
+            st.session_state["loo_words"] = loo_words
+            st.session_state["loo_deltas"] = loo_deltas
+            st.rerun()
+
+        if "loo_words" in st.session_state and st.session_state["loo_words"]:
+            loo_words = st.session_state["loo_words"]
+            loo_deltas = st.session_state["loo_deltas"]
+
+            # Summary stats
+            abs_deltas = [abs(d) for d in loo_deltas]
+            max_impact = max(abs_deltas)
+            most_impactful = loo_words[abs_deltas.index(max_impact)]
+            flips = sum(
+                1 for d in loo_deltas
+                if (orig_res["label"] == "FAKE" and d < -orig_res["confidence"] + 0.5)
+                or (orig_res["label"] == "TRUE" and d > 0.5 - (1 - orig_res["confidence"]))
+            )
+
+            s1, s2, s3 = st.columns(3)
+            s1.metric("Words scanned", len(loo_words))
+            s2.metric("Most impactful word", most_impactful)
+            s3.metric("Label-flipping words", flips)
+
+            st.plotly_chart(
+                vz.build_loo_importance_bar(
+                    loo_words, loo_deltas, orig_res["label"], top_n=25
+                ),
+                use_container_width=True,
+            )
+
+            with st.expander("Full LOO results table"):
+                import pandas as pd
+                loo_df = pd.DataFrame({
+                    "Word": loo_words,
+                    "FAKE prob Δ": loo_deltas,
+                    "|Δ|": abs_deltas,
+                }).sort_values("|Δ|", ascending=False).reset_index(drop=True)
+                st.dataframe(loo_df, use_container_width=True)
+
+            # ── Cumulative masking ────────────────────────────────────────────
+            st.divider()
+            st.markdown("#### 📈 Cumulative Masking")
+            st.caption(
+                "Progressively masks the most impactful words (from LOO) "
+                "one by one and plots the FAKE probability curve. Shows at "
+                "what point the model starts to change its mind."
+            )
+            cum_n = st.slider(
+                "Words to mask cumulatively", 5, min(30, len(loo_words)),
+                min(15, len(loo_words)), key="cum_n",
+            )
+
+            if st.button("▶ Run Cumulative Masking", key="cum_run"):
+                # Sort LOO words by absolute impact descending
+                sorted_pairs = sorted(
+                    zip(loo_words, loo_deltas),
+                    key=lambda p: abs(p[1]), reverse=True,
+                )[:cum_n]
+
+                orig_fake_prob = orig_res["probs"][
+                    next(
+                        i for i, p in enumerate(
+                            mu._resolve_label_map(model).values()
+                        ) if p.upper() == "FAKE"
+                    )
+                ]
+
+                cum_words: list[str] = []
+                cum_probs: list[float] = []
+                masked_text = article_text
+                progress = st.progress(0, text="Cumulative masking…")
+                for idx, (word, _) in enumerate(sorted_pairs):
+                    masked_text = mu.mask_word(masked_text, word, tokenizer)
+                    r = mu.analyze_article(masked_text, tokenizer, model)
+                    new_fake_prob = r["probs"][
+                        next(
+                            i for i, p in enumerate(
+                                mu._resolve_label_map(model).values()
+                            ) if p.upper() == "FAKE"
+                        )
+                    ]
+                    cum_words.append(word)
+                    cum_probs.append(new_fake_prob)
+                    progress.progress(
+                        (idx + 1) / len(sorted_pairs),
+                        text=f"Cumulative masking… {idx+1}/{len(sorted_pairs)}"
+                    )
+                progress.empty()
+                st.session_state["cum_words"] = cum_words
+                st.session_state["cum_probs"] = cum_probs
+                st.session_state["cum_orig_prob"] = orig_fake_prob
+                st.rerun()
+
+            if "cum_words" in st.session_state and st.session_state["cum_words"]:
+                st.plotly_chart(
+                    vz.build_cumulative_masking_chart(
+                        st.session_state["cum_words"],
+                        st.session_state["cum_probs"],
+                        st.session_state["cum_orig_prob"],
+                    ),
+                    use_container_width=True,
+                )
 
         st.divider()
 

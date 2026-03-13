@@ -411,7 +411,9 @@ def build_word_importance_bar(
     pairs = [
         (_clean_token(t), float(w))
         for t, w in zip(tokens, weights)
-        if t not in special and not (filter_stopwords and _is_stopword(t))
+        if t not in special
+        and len(_clean_token(t)) >= 2
+        and not (filter_stopwords and _is_stopword(t))
     ]
     # sort ascending for horizontal bars (bottom = highest)
     pairs.sort(key=lambda x: x[1])
@@ -469,5 +471,106 @@ def build_confusion_matrix(
         yaxis_autorange="reversed",
         height=400,
         margin=dict(l=80, r=20, t=60, b=60),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# 9.  Leave-One-Out word importance bar chart
+# ---------------------------------------------------------------------------
+def build_loo_importance_bar(
+    words: list[str],
+    deltas: list[float],
+    original_label: str,
+    top_n: int = 25,
+) -> go.Figure:
+    """Horizontal bar chart showing confidence shift when each word is masked.
+
+    *deltas* are signed: negative = masking moved prediction toward REAL,
+    positive = masking moved prediction toward FAKE.
+    Bars are sorted by absolute impact so the most influential words appear
+    at the top.
+    """
+    # Pair, sort by absolute delta descending, take top_n
+    pairs = sorted(
+        zip(words, deltas), key=lambda p: abs(p[1]), reverse=True
+    )[:top_n]
+    # Reverse so largest bar is at the top of the horizontal chart
+    pairs = pairs[::-1]
+
+    labels = [p[0] for p in pairs]
+    values = [p[1] for p in pairs]
+
+    # Colour: red if masking increases FAKE confidence, green if decreases
+    colours = ["#e63946" if v > 0 else "#2a9d8f" for v in values]
+
+    fig = go.Figure(
+        go.Bar(
+            x=values, y=labels, orientation="h",
+            marker_color=colours, opacity=0.85,
+        )
+    )
+    fig.update_layout(
+        title=f"Top-{min(top_n, len(pairs))} Words by Masking Impact (LOO)",
+        xaxis_title="Confidence Δ (FAKE prob shift when word is masked)",
+        yaxis_title="Masked Word",
+        height=max(350, min(top_n, len(pairs)) * 24),
+        margin=dict(l=120, r=20, t=50, b=50),
+    )
+    fig.add_vline(x=0, line_dash="dash", line_color="gray", opacity=0.5)
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# 10.  Cumulative masking line chart
+# ---------------------------------------------------------------------------
+def build_cumulative_masking_chart(
+    words: list[str],
+    fake_probs: list[float],
+    original_fake_prob: float,
+) -> go.Figure:
+    """Line chart showing FAKE probability as words are cumulatively masked.
+
+    Parameters
+    ----------
+    words : ordered list of words masked (most impactful first)
+    fake_probs : FAKE probability after masking words[0..i] cumulatively
+    original_fake_prob : baseline FAKE probability (no masking)
+    """
+    x_labels = ["(none)"] + [f"+{w}" for w in words]
+    y_values = [original_fake_prob] + fake_probs
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=list(range(len(x_labels))),
+        y=y_values,
+        mode="lines+markers",
+        marker=dict(size=7),
+        line=dict(width=2.5),
+        text=x_labels,
+        hovertemplate="%{text}<br>FAKE prob: %{y:.4f}<extra></extra>",
+    ))
+    fig.add_hline(
+        y=0.5, line_dash="dash", line_color="red", opacity=0.6,
+        annotation_text="Decision boundary",
+        annotation_position="top left",
+    )
+    fig.add_hline(
+        y=original_fake_prob, line_dash="dot", line_color="gray", opacity=0.4,
+        annotation_text="Original",
+        annotation_position="bottom right",
+    )
+    fig.update_layout(
+        title="Cumulative Masking — FAKE Probability Curve",
+        xaxis_title="Words masked (cumulative, most impactful first)",
+        yaxis_title="P(FAKE)",
+        yaxis_range=[-0.05, 1.05],
+        xaxis=dict(
+            tickvals=list(range(len(x_labels))),
+            ticktext=x_labels,
+            tickangle=45,
+        ),
+        height=420,
+        margin=dict(l=60, r=20, t=50, b=100),
     )
     return fig

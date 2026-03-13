@@ -12,13 +12,10 @@ Full datasets:
 """
 
 from __future__ import annotations
-<<<<<<< HEAD
 import os
 import pandas as pd
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data", "processed")
-=======
->>>>>>> 8026d7b66beff3dc481f8eff7375889d8a1aa64c
 
 # ---------------------------------------------------------------------------
 # Sample articles per dataset
@@ -180,7 +177,6 @@ def get_articles(dataset: str) -> list[dict]:
 def article_display_name(article: dict) -> str:
     """Short label for a selectbox entry."""
     icon = "🔴" if article["label"] == "FAKE" else "🟢"
-<<<<<<< HEAD
     return f"{icon} {article['title']}"
 
 
@@ -194,7 +190,7 @@ def load_split(split: str = "test") -> pd.DataFrame:
     return pd.read_csv(path)
 
 
-def get_random_articles(split: str = "test", n: int = 8, seed: int = 42) -> list[dict]:
+def get_random_articles(split: str = "test", n: int = 1, seed: int = 43) -> list[dict]:
     """Return *n* random articles from a processed split as dicts."""
     df = load_split(split)
     sample = df.sample(n=min(n, len(df)), random_state=seed)
@@ -206,6 +202,3 @@ def get_random_articles(split: str = "test", n: int = 8, seed: int = 42) -> list
         title = f"{source} — {text[:60]}…" if len(text) > 60 else f"{source} — {text}"
         articles.append({"label": label, "title": title, "text": text})
     return articles
-=======
-    return f"{icon} {article['title']}"
->>>>>>> 8026d7b66beff3dc481f8eff7375889d8a1aa64c
