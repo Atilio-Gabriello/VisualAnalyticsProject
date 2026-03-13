@@ -1,3 +1,7 @@
 .venv
+<<<<<<< HEAD
 __pycache__
 .archive
+=======
+__pycache__
+>>>>>>> 8026d7b66beff3dc481f8eff7375889d8a1aa64c

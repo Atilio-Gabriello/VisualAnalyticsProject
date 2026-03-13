@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import contextlib
 import copy
+<<<<<<< HEAD
 import logging
+=======
+>>>>>>> 8026d7b66beff3dc481f8eff7375889d8a1aa64c
 from typing import Any
 
 import numpy as np
@@ -27,10 +30,17 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 # ---------------------------------------------------------------------------
 # Default model
 # ---------------------------------------------------------------------------
+<<<<<<< HEAD
 # A RoBERTa-base model fine-tuned for fake-news detection.
 # Label mapping: 0 → FAKE, 1 → TRUE  (verified against the model card).
 DEFAULT_MODEL_NAME = "hamzab/roberta-fake-news-classification"
 FALLBACK_LABEL_MAP = {0: "FAKE", 1: "TRUE"}
+=======
+# A DistilBERT model fine-tuned on a fake-news corpus (WELFake subset).
+# Label mapping: 0 → REAL, 1 → FAKE  (verified against the model card).
+DEFAULT_MODEL_NAME = "mrm8488/bert-tiny-finetuned-fake-news-detection"
+FALLBACK_LABEL_MAP = {0: "REAL", 1: "FAKE"}
+>>>>>>> 8026d7b66beff3dc481f8eff7375889d8a1aa64c
 
 
 # ---------------------------------------------------------------------------
@@ -40,13 +50,19 @@ FALLBACK_LABEL_MAP = {0: "FAKE", 1: "TRUE"}
 def load_model(model_name: str = DEFAULT_MODEL_NAME) -> tuple:
     """Return (tokenizer, model) cached across Streamlit reruns."""
     tokenizer = AutoTokenizer.from_pretrained(model_name)
+<<<<<<< HEAD
     # Suppress the UNEXPECTED key warning for position_ids
     logging.getLogger("transformers.modeling_utils").setLevel(logging.ERROR)
+=======
+>>>>>>> 8026d7b66beff3dc481f8eff7375889d8a1aa64c
     model = AutoModelForSequenceClassification.from_pretrained(
         model_name,
         output_attentions=True,   # make sure attention tensors are returned
     )
+<<<<<<< HEAD
     logging.getLogger("transformers.modeling_utils").setLevel(logging.WARNING)
+=======
+>>>>>>> 8026d7b66beff3dc481f8eff7375889d8a1aa64c
     model.eval()
     return tokenizer, model
 
@@ -249,6 +265,7 @@ def compute_delta(
         "original_conf": orig_conf,
         "modified_conf": mod_conf,
     }
+<<<<<<< HEAD
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -536,3 +553,5 @@ def run_what_if_scenario(
         "perturbation_type": perturbation_type,
         "target_word": target_word,
     }
+=======
+>>>>>>> 8026d7b66beff3dc481f8eff7375889d8a1aa64c
