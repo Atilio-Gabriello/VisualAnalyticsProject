@@ -7,9 +7,13 @@ and reusable outside Streamlit.
 Key outputs
 -----------
 - Plotly confidence gauge
-- Plotly attention heatmap (layer × head view)
+- Plotly attention heatmap (layer x head view)
 - HTML/CSS token-highlight block (the "attention map" over words)
 - Plotly delta bar (original vs. modified confidence)
+- Word-level importance bar chart (aggregated from subtokens)
+- Word-level attention-coloured HTML
+- Embedding / clustering scatter plot
+- Source-wise metrics charts
 """
 
 from __future__ import annotations
@@ -75,7 +79,7 @@ def _attention_colour(weight: float, label: str) -> str:
 
 
 def _clean_token(token: str) -> str:
-    """Strip leading wordpiece markers (## for BERT, Ġ for RoBERTa) for display."""
+    """Strip leading wordpiece markers (Ġ for RoBERTa, ## for BERT-family) for display."""
     return token.lstrip("\u0120").lstrip("#")
 
 
@@ -572,5 +576,488 @@ def build_cumulative_masking_chart(
         ),
         height=420,
         margin=dict(l=60, r=20, t=50, b=100),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# 11.  Word Context Explorer — bidirectional attention for a selected token
+# ---------------------------------------------------------------------------
+def _find_token_indices(tokens: list[str], word: str) -> list[int]:
+    """Return token indices whose cleaned text matches *word* (case-insensitive)."""
+    word_low = word.lower()
+    return [
+        i for i, t in enumerate(tokens)
+        if _clean_token(t).lower() == word_low
+        and t not in ("[CLS]", "[SEP]", "<s>", "</s>", "<pad>")
+    ]
+
+
+def build_token_context_chart(
+    tokens: list[str],
+    attentions: list[np.ndarray],
+    target_word: str,
+    label: str,
+    layer_idx: int | None = None,
+    head_idx: int | None = None,
+    aggregation: str = "mean",
+    top_n: int = 20,
+    filter_stopwords: bool = True,
+) -> go.Figure | None:
+    """Bi-directional attention bar chart for a selected token.
+
+    Shows two horizontal bar series:
+    - **Attends-to**: which other tokens the target word pays attention to
+    - **Attended-by**: which other tokens pay attention to the target word
+
+    Returns None if the target word is not found among the tokens.
+    """
+    indices = _find_token_indices(tokens, target_word)
+    if not indices:
+        return None
+
+    # Collect per-token attention vectors across selected layers/heads
+    attends_to_all: list[np.ndarray] = []   # target → others
+    attended_by_all: list[np.ndarray] = []  # others → target
+
+    for l_idx, layer_attn in enumerate(attentions):
+        if layer_idx is not None and l_idx != layer_idx:
+            continue
+        n_heads = layer_attn.shape[0]
+        for h_idx in range(n_heads):
+            if head_idx is not None and h_idx != head_idx:
+                continue
+            mat = layer_attn[h_idx]  # (seq_len, seq_len)
+            # Average across all token occurrences of target_word
+            for idx in indices:
+                attends_to_all.append(mat[idx])      # row: query=target
+                attended_by_all.append(mat[:, idx])   # col: key=target
+
+    if not attends_to_all:
+        return None
+
+    attends_to = np.stack(attends_to_all).mean(axis=0)
+    attended_by = np.stack(attended_by_all).mean(axis=0)
+
+    # Build pairs (token, score) filtering specials and optionally stopwords
+    special = {"[CLS]", "[SEP]", "<s>", "</s>", "<pad>"}
+    skip_indices = set(indices)  # exclude the target itself
+
+    def _make_pairs(scores: np.ndarray) -> list[tuple[str, float]]:
+        pairs = []
+        for i, (tok, val) in enumerate(zip(tokens, scores)):
+            if i in skip_indices or tok in special:
+                continue
+            if filter_stopwords and _is_stopword(tok):
+                continue
+            ct = _clean_token(tok)
+            if len(ct) < 2:
+                continue
+            pairs.append((ct, float(val)))
+        pairs.sort(key=lambda p: p[1], reverse=True)
+        return pairs[:top_n]
+
+    to_pairs = _make_pairs(attends_to)
+    by_pairs = _make_pairs(attended_by)
+
+    if not to_pairs and not by_pairs:
+        return None
+
+    # Build subplot with two horizontal bar charts
+    fig = make_subplots(
+        rows=1, cols=2,
+        subplot_titles=[
+            f'"{target_word}" attends to →',
+            f'→ attend to "{target_word}"',
+        ],
+        horizontal_spacing=0.15,
+    )
+
+    colour_to = "#e63946" if label == "FAKE" else "#2a9d8f"
+    colour_by = "#d4a017" if label == "FAKE" else "#457b9d"
+
+    # Attends-to (left)
+    if to_pairs:
+        to_pairs_rev = to_pairs[::-1]
+        fig.add_trace(
+            go.Bar(
+                x=[p[1] for p in to_pairs_rev],
+                y=[p[0] for p in to_pairs_rev],
+                orientation="h",
+                marker_color=colour_to,
+                opacity=0.85,
+                name="Attends to",
+                showlegend=False,
+            ),
+            row=1, col=1,
+        )
+
+    # Attended-by (right)
+    if by_pairs:
+        by_pairs_rev = by_pairs[::-1]
+        fig.add_trace(
+            go.Bar(
+                x=[p[1] for p in by_pairs_rev],
+                y=[p[0] for p in by_pairs_rev],
+                orientation="h",
+                marker_color=colour_by,
+                opacity=0.85,
+                name="Attended by",
+                showlegend=False,
+            ),
+            row=1, col=2,
+        )
+
+    n_bars = max(len(to_pairs), len(by_pairs), 1)
+    fig.update_layout(
+        title=f'Context Attention for "{target_word}"',
+        height=max(350, n_bars * 24),
+        margin=dict(l=110, r=20, t=70, b=40),
+    )
+    return fig
+
+
+def build_kwic_html(
+    text: str,
+    target_word: str,
+    label: str,
+    window: int = 80,
+) -> str:
+    """Key-Word-In-Context (KWIC) view: show each occurrence of *target_word*
+    in its surrounding text with the keyword highlighted.
+
+    Parameters
+    ----------
+    text        : original article text
+    target_word : word to highlight
+    label       : "FAKE" or "REAL" (determines highlight colour)
+    window      : number of characters of context on each side
+    """
+    import re as _re
+    pattern = _re.compile(
+        r"\b" + _re.escape(target_word) + r"\b",
+        _re.IGNORECASE,
+    )
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return "<p style='color:gray;'>Word not found in article text.</p>"
+
+    highlight_col = "#e63946" if label == "FAKE" else "#2a9d8f"
+    rows: list[str] = []
+    for m in matches:
+        start = max(0, m.start() - window)
+        end = min(len(text), m.end() + window)
+        before = text[start:m.start()].replace("<", "&lt;")
+        word = text[m.start():m.end()].replace("<", "&lt;")
+        after = text[m.end():end].replace("<", "&lt;")
+        prefix = "…" if start > 0 else ""
+        suffix = "…" if end < len(text) else ""
+        rows.append(
+            f"<div style='padding:6px 10px;margin:4px 0;background:#fafafa;"
+            f"border-left:3px solid {highlight_col};font-family:Georgia,serif;"
+            f"font-size:14px;line-height:1.6;border-radius:3px;'>"
+            f"{prefix}{before}"
+            f"<span style='background:{highlight_col};color:white;padding:1px 5px;"
+            f"border-radius:3px;font-weight:bold;'>{word}</span>"
+            f"{after}{suffix}</div>"
+        )
+    return "\n".join(rows)
+
+
+# ---------------------------------------------------------------------------
+# 12.  Word-level importance bar chart (aggregated from subtokens)
+# ---------------------------------------------------------------------------
+def build_word_importance_bar_aligned(
+    word_weights: list[tuple[str, float]],
+    top_n: int = 20,
+    label: str = "FAKE",
+    filter_stopwords: bool = True,
+) -> go.Figure:
+    """Horizontal bar chart of word-level importance (aggregated from subtokens).
+
+    Parameters
+    ----------
+    word_weights : list of (word, weight) tuples from aggregate_word_weights
+    """
+    pairs = [
+        (w, v) for w, v in word_weights
+        if len(w.strip()) >= 2
+        and not (filter_stopwords and _is_stopword(w))
+    ]
+    pairs.sort(key=lambda x: x[1])
+    pairs = pairs[-top_n:]
+
+    words = [p[0] for p in pairs]
+    vals = [p[1] for p in pairs]
+
+    colour = "#e63946" if label == "FAKE" else "#2a9d8f"
+    fig = go.Figure(
+        go.Bar(
+            x=vals, y=words, orientation="h",
+            marker_color=colour, opacity=0.85,
+        )
+    )
+    fig.update_layout(
+        title=f"Top-{top_n} Word Importance (Attention, word-level)",
+        xaxis_title="Aggregated Attention Weight",
+        yaxis_title="Word",
+        height=max(300, min(top_n, len(pairs)) * 22),
+        margin=dict(l=120, r=20, t=50, b=40),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# 13.  Word-level attention-coloured HTML
+# ---------------------------------------------------------------------------
+def build_word_attention_html(
+    word_weights: list[tuple[str, float]],
+    label: str,
+    dim_stopwords: bool = False,
+) -> str:
+    """Build attention-coloured HTML at word level (not subtoken level).
+
+    Parameters
+    ----------
+    word_weights : list of (word, weight) tuples from aggregate_word_weights
+    """
+    if not word_weights:
+        return "<p style='color:gray;'>No word weights available.</p>"
+
+    weights = [w for _, w in word_weights]
+    w_min = min(weights)
+    w_max = max(weights)
+    denom = w_max - w_min
+    if denom < 1e-9:
+        norm_weights = [0.5] * len(weights)
+    else:
+        norm_weights = [(w - w_min) / denom for w in weights]
+
+    spans: list[str] = []
+    for (word, _), nw in zip(word_weights, norm_weights):
+        is_stop = _is_stopword(word)
+        if dim_stopwords and is_stop:
+            bg = "rgba(200,200,200,0.15)"
+            border_col = bg
+        else:
+            bg = _attention_colour(float(nw), label)
+            border_col = bg
+        pct = int(nw * 100)
+        escaped_word = word.replace("<", "&lt;").replace(">", "&gt;")
+        span = (
+            f'<span title="attention: {pct}%{" (stopword)" if is_stop else ""}" '
+            f'style="background:{bg};border-radius:3px;padding:2px 6px;'
+            f'margin:1px;display:inline-block;font-size:15px;color:#111;'
+            f'border-bottom:2px solid {border_col};">'
+            f"{escaped_word}</span>"
+        )
+        spans.append(span)
+
+    body = " ".join(spans)
+    html = (
+        "<div style='line-height:2.4;font-family:Georgia,serif;"
+        "padding:12px;background:#fafafa;border-radius:6px;"
+        "border:1px solid #ddd;'>"
+        + body
+        + "</div>"
+    )
+    return html
+
+
+# ---------------------------------------------------------------------------
+# 14.  Embedding / clustering scatter plot
+# ---------------------------------------------------------------------------
+def build_embedding_scatter(
+    coords_2d: list[list[float]],
+    color_values: list,
+    color_label: str = "Label",
+    texts: list[str] | None = None,
+    sources: list[str] | None = None,
+    title: str = "Article Embedding Scatter",
+) -> go.Figure:
+    """2D scatter plot of article embeddings colored by a categorical variable.
+
+    Parameters
+    ----------
+    coords_2d : list of [x, y] pairs (from t-SNE or UMAP)
+    color_values : list of category values for coloring (e.g. labels, sources)
+    texts : hover text (article previews)
+    """
+    import plotly.express as px
+
+    data = {
+        "x": [c[0] for c in coords_2d],
+        "y": [c[1] for c in coords_2d],
+        color_label: [str(v) for v in color_values],
+    }
+    if texts:
+        data["preview"] = [t[:150] + "…" if len(t) > 150 else t for t in texts]
+    if sources:
+        data["source"] = sources
+
+    hover_data = {}
+    if texts:
+        hover_data["preview"] = True
+    if sources:
+        hover_data["source"] = True
+
+    fig = px.scatter(
+        data,
+        x="x", y="y",
+        color=color_label,
+        hover_data=hover_data,
+        title=title,
+        color_discrete_sequence=px.colors.qualitative.Set2,
+    )
+    fig.update_layout(
+        xaxis_title="Dimension 1",
+        yaxis_title="Dimension 2",
+        height=550,
+        margin=dict(l=50, r=20, t=60, b=50),
+    )
+    fig.update_traces(marker=dict(size=6, opacity=0.7))
+    return fig
+
+
+def build_embedding_scatter_continuous(
+    coords_2d: list[list[float]],
+    color_values: list[float],
+    color_label: str = "Confidence",
+    texts: list[str] | None = None,
+    sources: list[str] | None = None,
+    title: str = "Article Embedding Scatter",
+) -> go.Figure:
+    """2D scatter plot colored by a continuous variable (e.g. confidence)."""
+    import plotly.express as px
+
+    data = {
+        "x": [c[0] for c in coords_2d],
+        "y": [c[1] for c in coords_2d],
+        color_label: color_values,
+    }
+    if texts:
+        data["preview"] = [t[:150] + "…" if len(t) > 150 else t for t in texts]
+    if sources:
+        data["source"] = sources
+
+    hover_data = {}
+    if texts:
+        hover_data["preview"] = True
+    if sources:
+        hover_data["source"] = True
+
+    fig = px.scatter(
+        data,
+        x="x", y="y",
+        color=color_label,
+        hover_data=hover_data,
+        title=title,
+        color_continuous_scale="RdYlGn_r",
+    )
+    fig.update_layout(
+        xaxis_title="Dimension 1",
+        yaxis_title="Dimension 2",
+        height=550,
+        margin=dict(l=50, r=20, t=60, b=50),
+    )
+    fig.update_traces(marker=dict(size=6, opacity=0.7))
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# 15.  Source-wise metrics bar chart
+# ---------------------------------------------------------------------------
+def build_source_metrics_bar(per_source: dict) -> go.Figure:
+    """Grouped bar chart showing accuracy/F1/precision/recall per source."""
+    sources = list(per_source.keys())
+    if not sources:
+        fig = go.Figure()
+        fig.update_layout(title="No source-level metrics available")
+        return fig
+
+    metrics = ["accuracy", "precision", "recall", "f1"]
+    colours = ["#2a9d8f", "#e9c46a", "#f4a261", "#e76f51"]
+
+    fig = go.Figure()
+    for metric, colour in zip(metrics, colours):
+        fig.add_trace(go.Bar(
+            name=metric.capitalize(),
+            x=sources,
+            y=[per_source[s].get(metric, 0) for s in sources],
+            marker_color=colour,
+            opacity=0.85,
+        ))
+
+    fig.update_layout(
+        barmode="group",
+        title="Per-Source Performance Metrics",
+        xaxis_title="Source",
+        yaxis_title="Score",
+        yaxis_range=[0, 1.05],
+        height=400,
+        margin=dict(l=60, r=20, t=60, b=60),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# 16.  Confidence distribution histogram
+# ---------------------------------------------------------------------------
+def build_confidence_histogram(
+    confidences: list[float],
+    labels: list[str],
+    title: str = "Confidence Distribution",
+) -> go.Figure:
+    """Overlapped histogram of model confidence for REAL vs FAKE predictions."""
+    import plotly.express as px
+
+    data = {"Confidence": confidences, "Predicted Label": labels}
+    fig = px.histogram(
+        data,
+        x="Confidence",
+        color="Predicted Label",
+        nbins=30,
+        barmode="overlay",
+        opacity=0.7,
+        title=title,
+        color_discrete_map={"FAKE": "#e63946", "REAL": "#2a9d8f"},
+    )
+    fig.update_layout(
+        height=350,
+        margin=dict(l=50, r=20, t=60, b=50),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# 17.  Chunk probability bar chart
+# ---------------------------------------------------------------------------
+def build_chunk_probs_chart(
+    chunk_probs: list[float],
+    chunk_labels: list[str],
+) -> go.Figure:
+    """Bar chart showing per-chunk FAKE probability for chunked analysis."""
+    colours = ["#e63946" if l == "FAKE" else "#2a9d8f" for l in chunk_labels]
+    x_labels = [f"Chunk {i+1}" for i in range(len(chunk_probs))]
+
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=x_labels,
+        y=chunk_probs,
+        marker_color=colours,
+        opacity=0.85,
+        text=[f"{p:.1%}" for p in chunk_probs],
+        textposition="auto",
+    ))
+    fig.add_hline(
+        y=0.5, line_dash="dash", line_color="gray", opacity=0.5,
+        annotation_text="Decision boundary",
+    )
+    fig.update_layout(
+        title="Per-Chunk FAKE Probability",
+        yaxis_title="P(FAKE)",
+        yaxis_range=[0, 1.05],
+        height=300,
+        margin=dict(l=60, r=20, t=60, b=50),
     )
     return fig

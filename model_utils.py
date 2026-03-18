@@ -1,15 +1,26 @@
 """
 model_utils.py
 --------------
-Handles all model-related operations:
-  - Loading a DistilBERT-based fake-news classifier from Hugging Face
+Handles all model-related operations for the RoBERTa-based fake-news classifier:
+  - Loading the model from Hugging Face
   - Running a forward pass and returning predictions + raw attention weights
-  - Token-masking (ablation by replacing tokens with [MASK])
+  - Token-masking (ablation by replacing tokens with <mask>)
   - Attention-head zeroing (ablation by disabling specific heads)
+  - Word-to-subtoken alignment for word-level UX
+  - Chunked analysis for long texts
+  - Article embedding extraction for clustering
+  - WordNet synonym/antonym lookup
 
-DistilBERT architecture reminder:
-  6 transformer layers, each with 12 attention heads → shape per layer:
+RoBERTa-base architecture:
+  12 transformer layers, each with 12 attention heads -> shape per layer:
   (batch=1, heads=12, seq_len, seq_len)
+
+Label conventions:
+  - Model (hamzab/roberta-fake-news-classification): resolved from model.config.id2label
+    Typically 0 -> FAKE, 1 -> REAL
+  - Dataset (preprocess.py): 0 = REAL, 1 = FAKE
+  - The app maps between these using string labels, not integer IDs,
+    so the different conventions are handled safely.
 """
 
 from __future__ import annotations
@@ -28,9 +39,13 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 # Default model
 # ---------------------------------------------------------------------------
 # A RoBERTa-base model fine-tuned for fake-news detection.
-# Label mapping: 0 → FAKE, 1 → TRUE  (verified against the model card).
+# Label mapping is resolved from model.config.id2label at runtime.
+# Fallback (if config is missing): 0 -> FAKE, 1 -> REAL.
 DEFAULT_MODEL_NAME = "hamzab/roberta-fake-news-classification"
-FALLBACK_LABEL_MAP = {0: "FAKE", 1: "TRUE"}
+FALLBACK_LABEL_MAP = {0: "FAKE", 1: "REAL"}
+
+# Dataset convention (from preprocess.py): 0 = REAL, 1 = FAKE
+DATASET_LABEL_MAP = {0: "REAL", 1: "FAKE"}
 
 
 # ---------------------------------------------------------------------------
@@ -174,11 +189,9 @@ def zeroed_heads(model, heads: list[tuple[int, int]]):
     def _make_hook(target_heads_for_layer: list[int]):
         def hook(module, input_, output):
             # output is a tuple; first element is the context layer output
-            # We need to intercept at the raw attention weight level.
-            # For DistilBERT this hook fires after multi-head attention.
-            # We zero the attention matrix entries for targeted heads.
+            # We intercept at the raw attention weight level.
             # output[0] = context layer tensor (batch, seq, hidden)
-            # output[1] = attention weights (batch, heads, seq, seq)  if returned
+            # output[1] = attention weights (batch, heads, seq, seq) if returned
             if len(output) >= 2 and output[1] is not None:
                 attn = output[1].clone()
                 attn[:, target_heads_for_layer, :, :] = 0.0
@@ -195,11 +208,11 @@ def zeroed_heads(model, heads: list[tuple[int, int]]):
     # Register hooks on the multi-head attention sub-modules
     for layer_idx, head_list in layer_to_heads.items():
         try:
-            # DistilBERT: model.distilbert.transformer.layer[i].attention
-            attn_module = model.distilbert.transformer.layer[layer_idx].attention
+            # RoBERTa: model.roberta.encoder.layer[i].attention.self
+            attn_module = model.roberta.encoder.layer[layer_idx].attention.self
         except AttributeError:
-            # BERT / other architectures
             try:
+                # Fallback for other architectures
                 attn_module = model.bert.encoder.layer[layer_idx].attention.self
             except AttributeError:
                 continue
@@ -308,7 +321,7 @@ def get_model_outputs(
     text : str
         The raw article string (not yet tokenised).
     model : transformers.PreTrainedModel
-        A fine-tuned BERT / DistilBERT sequence-classification model.
+        A fine-tuned RoBERTa sequence-classification model.
         Must have been loaded with ``output_attentions=True``.
     tokenizer : transformers.PreTrainedTokenizer
         The tokenizer that matches *model*.
@@ -324,8 +337,7 @@ def get_model_outputs(
     attentions : tuple[torch.Tensor, ...]
         One tensor per transformer layer.  Each tensor has the shape
         ``(1, n_heads, seq_len, seq_len)`` — the raw attention weights
-        before any aggregation.  For DistilBERT there are 6 layers;
-        for BERT-base there are 12.
+        before any aggregation.  For RoBERTa-base there are 12 layers.
 
     Notes
     -----
@@ -361,8 +373,8 @@ def get_model_outputs(
     probs = torch.softmax(logits, dim=-1).squeeze()         # (n_classes,)
 
     # Resolve which index corresponds to "FAKE".
-    # The model's id2label maps int → str, so we search for the FAKE entry.
-    label_map = _resolve_label_map(model)                   # {0: "REAL", 1: "FAKE"}
+    # The model's id2label maps int -> str, so we search for the FAKE entry.
+    label_map = _resolve_label_map(model)
     fake_class_id = next(
         (idx for idx, lbl in label_map.items() if lbl.upper() == "FAKE"),
         1,  # sensible default: index 1 is FAKE in most binary classifiers
@@ -408,16 +420,16 @@ def mask_word(
     ----------------
     We perform the substitution **before** tokenisation (i.e. on the raw
     string) rather than after.  This means:
-      * The ``[MASK]`` token occupies the same positional slot the original
+      * The mask token occupies the same positional slot the original
         word would have, preserving the sequence length and positional
         embeddings as closely as possible.
-      * The tokenizer will later split ``[MASK]`` into a single special
-        token (token-id 103 for BERT), so positional alignment is kept.
+      * The tokenizer will later split the mask token into the appropriate
+        special token for the model (e.g. ``<mask>`` for RoBERTa).
     """
 
     # Get the canonical mask-token string from the tokenizer.
-    # For BERT/DistilBERT this is "[MASK]".
-    mask_token = tokenizer.mask_token          # e.g. "[MASK]"
+    # For RoBERTa this is "<mask>".
+    mask_token = tokenizer.mask_token          # e.g. "<mask>"
 
     # Build a regex that matches the *exact* word, respecting word
     # boundaries (\b) and ignoring case so "War" matches "war".
@@ -537,3 +549,285 @@ def run_what_if_scenario(
         "perturbation_type": perturbation_type,
         "target_word": target_word,
     }
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Word-to-Subtoken Alignment
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_word_token_alignment(
+    text: str,
+    tokenizer,
+    max_length: int = 512,
+) -> list[dict]:
+    """Group subword tokens into word-level units using offset mapping.
+
+    Returns a list of dicts, one per word:
+        {"word": str, "token_indices": list[int], "char_start": int, "char_end": int}
+
+    Special tokens (<s>, </s>) are excluded from the alignment.
+    """
+    encoding = tokenizer(
+        text,
+        return_offsets_mapping=True,
+        truncation=True,
+        max_length=max_length,
+        return_tensors="pt",
+    )
+    tokens = tokenizer.convert_ids_to_tokens(encoding["input_ids"].squeeze().tolist())
+    offsets = encoding["offset_mapping"].squeeze().tolist()
+
+    groups: list[dict] = []
+    current_indices: list[int] = []
+    current_start: int | None = None
+    current_end: int | None = None
+
+    for i, (tok, (start, end)) in enumerate(zip(tokens, offsets)):
+        # Skip special tokens (offset 0,0)
+        if start == 0 and end == 0:
+            continue
+
+        if current_start is None:
+            current_start = start
+            current_end = end
+            current_indices = [i]
+        elif start == current_end:
+            # Continuation of the same word (contiguous offset)
+            current_end = end
+            current_indices.append(i)
+        else:
+            # New word — flush the current group
+            groups.append({
+                "word": text[current_start:current_end],
+                "token_indices": current_indices,
+                "char_start": current_start,
+                "char_end": current_end,
+            })
+            current_start = start
+            current_end = end
+            current_indices = [i]
+
+    if current_indices and current_start is not None:
+        groups.append({
+            "word": text[current_start:current_end],
+            "token_indices": current_indices,
+            "char_start": current_start,
+            "char_end": current_end,
+        })
+
+    return groups
+
+
+def aggregate_word_weights(
+    token_weights: np.ndarray,
+    alignment: list[dict],
+    method: str = "mean",
+) -> list[tuple[str, float]]:
+    """Aggregate subtoken-level weights to word level.
+
+    Parameters
+    ----------
+    token_weights : 1-D array of shape (seq_len,)
+    alignment : output of build_word_token_alignment
+    method : "mean", "max", or "sum"
+
+    Returns
+    -------
+    List of (word, aggregated_weight) tuples.
+    """
+    result: list[tuple[str, float]] = []
+    for group in alignment:
+        indices = group["token_indices"]
+        if not indices:
+            continue
+        weights = token_weights[indices]
+        if method == "max":
+            agg = float(np.max(weights))
+        elif method == "sum":
+            agg = float(np.sum(weights))
+        else:
+            agg = float(np.mean(weights))
+        result.append((group["word"], agg))
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Chunked Analysis for Long Texts
+# ═══════════════════════════════════════════════════════════════════════════
+
+def analyze_article_chunked(
+    text: str,
+    tokenizer,
+    model,
+    max_length: int = 512,
+    stride: int = 256,
+    aggregation: str = "mean",
+) -> dict[str, Any]:
+    """Analyze long text using overlapping chunks and aggregate predictions.
+
+    Parameters
+    ----------
+    stride : int
+        Number of tokens to advance between chunks.
+    aggregation : "mean", "max", or "weighted_mean"
+        How to combine FAKE probabilities across chunks.
+
+    Returns
+    -------
+    Dict with keys: label, confidence, probs, fake_prob, n_chunks,
+    total_tokens, truncated, chunk_probs, chunk_labels, plus standard
+    analysis keys (tokens, attentions, etc.) from the first chunk.
+    """
+    label_map = _resolve_label_map(model)
+    fake_class_id = next(
+        (idx for idx, lbl in label_map.items() if lbl.upper() == "FAKE"),
+        0,
+    )
+
+    full_encoding = tokenizer(text, truncation=False, return_tensors="pt")
+    total_tokens = full_encoding["input_ids"].shape[1]
+
+    # If text fits in one chunk, use standard analysis
+    if total_tokens <= max_length:
+        result = analyze_article(text, tokenizer, model, max_length=max_length)
+        fake_prob = result["probs"][fake_class_id]
+        result["fake_prob"] = fake_prob
+        result["n_chunks"] = 1
+        result["total_tokens"] = total_tokens
+        result["truncated"] = False
+        result["chunk_probs"] = [fake_prob]
+        result["chunk_labels"] = [result["label"]]
+        return result
+
+    # Split into overlapping chunks by token IDs
+    all_ids = full_encoding["input_ids"].squeeze().tolist()
+    bos_id = tokenizer.bos_token_id or tokenizer.cls_token_id
+    eos_id = tokenizer.eos_token_id or tokenizer.sep_token_id
+    content_ids = all_ids[1:-1] if len(all_ids) > 2 else all_ids
+
+    usable_length = max_length - 2  # reserve for <s> and </s>
+    chunk_fake_probs: list[float] = []
+    chunk_labels: list[str] = []
+    chunk_confidences: list[float] = []
+
+    pos = 0
+    while pos < len(content_ids):
+        chunk_ids = content_ids[pos:pos + usable_length]
+        input_ids = [bos_id] + chunk_ids + [eos_id]
+        inputs = {
+            "input_ids": torch.tensor([input_ids]),
+            "attention_mask": torch.ones(1, len(input_ids), dtype=torch.long),
+        }
+
+        with torch.no_grad():
+            outputs = model(**inputs, output_attentions=False)
+
+        logits = outputs.logits
+        probs = torch.softmax(logits, dim=-1).squeeze().numpy()
+        pred_id = int(torch.argmax(logits, dim=-1))
+
+        chunk_fake_probs.append(float(probs[fake_class_id]))
+        chunk_labels.append(label_map.get(pred_id, f"CLASS_{pred_id}"))
+        chunk_confidences.append(float(probs[pred_id]))
+
+        pos += stride
+        if pos >= len(content_ids):
+            break
+        # Absorb tiny trailing chunks
+        if len(content_ids) - pos < usable_length // 4:
+            chunk_ids = content_ids[pos:]
+            input_ids = [bos_id] + chunk_ids + [eos_id]
+            inputs = {
+                "input_ids": torch.tensor([input_ids]),
+                "attention_mask": torch.ones(1, len(input_ids), dtype=torch.long),
+            }
+            with torch.no_grad():
+                outputs = model(**inputs, output_attentions=False)
+            logits = outputs.logits
+            probs = torch.softmax(logits, dim=-1).squeeze().numpy()
+            pred_id = int(torch.argmax(logits, dim=-1))
+            chunk_fake_probs.append(float(probs[fake_class_id]))
+            chunk_labels.append(label_map.get(pred_id, f"CLASS_{pred_id}"))
+            chunk_confidences.append(float(probs[pred_id]))
+            break
+
+    # Aggregate
+    if aggregation == "max":
+        agg_fake_prob = max(chunk_fake_probs)
+    elif aggregation == "weighted_mean":
+        total_w = sum(chunk_confidences)
+        if total_w > 0:
+            agg_fake_prob = sum(
+                fp * c for fp, c in zip(chunk_fake_probs, chunk_confidences)
+            ) / total_w
+        else:
+            agg_fake_prob = float(np.mean(chunk_fake_probs))
+    else:
+        agg_fake_prob = float(np.mean(chunk_fake_probs))
+
+    agg_label = "FAKE" if agg_fake_prob >= 0.5 else "REAL"
+    agg_confidence = agg_fake_prob if agg_label == "FAKE" else 1.0 - agg_fake_prob
+
+    # Run standard truncated analysis for attention visualization on first chunk
+    truncated_result = analyze_article(text, tokenizer, model, max_length=max_length)
+
+    return {
+        "label": agg_label,
+        "confidence": agg_confidence,
+        "probs": truncated_result["probs"],
+        "fake_prob": agg_fake_prob,
+        "tokens": truncated_result["tokens"],
+        "attentions": truncated_result["attentions"],
+        "n_layers": truncated_result["n_layers"],
+        "n_heads": truncated_result["n_heads"],
+        "n_chunks": len(chunk_fake_probs),
+        "total_tokens": total_tokens,
+        "truncated": False,
+        "chunk_probs": chunk_fake_probs,
+        "chunk_labels": chunk_labels,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Article Embedding Extraction (for clustering)
+# ═══════════════════════════════════════════════════════════════════════════
+
+def get_article_embedding(
+    text: str,
+    tokenizer,
+    model,
+    max_length: int = 512,
+) -> np.ndarray:
+    """Extract the CLS token embedding for an article.
+
+    Returns a 1-D numpy array of shape (hidden_size,).
+    """
+    inputs = tokenizer(
+        text,
+        return_tensors="pt",
+        max_length=max_length,
+        truncation=True,
+        padding=False,
+    )
+
+    with torch.no_grad():
+        outputs = model(**inputs, output_attentions=False, output_hidden_states=True)
+
+    # Last hidden state CLS token is at position 0
+    cls_embedding = outputs.hidden_states[-1][0, 0, :].numpy()
+    return cls_embedding
+
+
+def get_fake_class_id(model) -> int:
+    """Return the integer class ID that corresponds to FAKE in the model."""
+    label_map = _resolve_label_map(model)
+    return next(
+        (idx for idx, lbl in label_map.items() if lbl.upper() == "FAKE"),
+        0,
+    )
+
+
+def get_token_count(text: str, tokenizer) -> int:
+    """Return the number of tokens the tokenizer produces for *text*."""
+    encoding = tokenizer(text, truncation=False)
+    return len(encoding["input_ids"])

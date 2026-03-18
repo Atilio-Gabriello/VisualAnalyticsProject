@@ -1,21 +1,24 @@
 """
 data_utils.py
 -------------
-Curated sample articles representing the three datasets mentioned in the
-project brief (LIAR, ISOT, WELFake).  These are representative *examples*
-for demonstration purposes — they are NOT the full datasets.
+Data loading, text cleaning, source filtering, and precomputed evaluation
+utilities for the Fake News Classifier Auditor.
 
-Full datasets:
-  - LIAR    : https://huggingface.co/datasets/liar
-  - ISOT    : https://www.uvic.ca/engineering/ece/isot/datasets/
-  - WELFake : https://huggingface.co/datasets/WELFake
+Supports:
+  - Loading processed CSV splits (train / val / test)
+  - Curated sample articles for demo
+  - Configurable text preprocessing (URL removal, handle stripping, etc.)
+  - Source-aware article selection and filtering
+  - Loading precomputed evaluation artifacts
 """
 
 from __future__ import annotations
+import json
 import os
 import pandas as pd
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data", "processed")
+PRECOMPUTED_DIR = os.path.join(os.path.dirname(__file__), "data", "precomputed")
 
 # ---------------------------------------------------------------------------
 # Sample articles per dataset
@@ -200,5 +203,181 @@ def get_random_articles(split: str = "test", n: int = 1, seed: int = 43) -> list
         text = str(row["text"])
         source = str(row.get("source", ""))
         title = f"{source} — {text[:60]}…" if len(text) > 60 else f"{source} — {text}"
-        articles.append({"label": label, "title": title, "text": text})
+        articles.append({"label": label, "title": title, "text": text, "source": source})
     return articles
+
+
+def get_random_articles_filtered(
+    split: str = "test",
+    n: int = 10,
+    seed: int = 43,
+    source: str | None = None,
+    label: int | None = None,
+) -> list[dict]:
+    """Load articles with optional source and label filtering."""
+    df = load_split(split)
+    if source is not None and "source" in df.columns:
+        df = df[df["source"] == source]
+    if label is not None:
+        df = df[df["label"] == label]
+    if len(df) == 0:
+        return []
+    sample = df.sample(n=min(n, len(df)), random_state=seed)
+    articles = []
+    for _, row in sample.iterrows():
+        lbl = "FAKE" if row["label"] == 1 else "REAL"
+        text = str(row["text"])
+        src = str(row.get("source", ""))
+        title = f"{src} — {text[:60]}…" if len(text) > 60 else f"{src} — {text}"
+        articles.append({"label": lbl, "title": title, "text": text, "source": src})
+    return articles
+
+
+def get_sources(split: str = "test") -> list[str]:
+    """Return unique source names in the split."""
+    df = load_split(split)
+    if "source" in df.columns:
+        return sorted(df["source"].dropna().unique().tolist())
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Text cleaning helpers — configurable preprocessing pipeline
+# ---------------------------------------------------------------------------
+import re as _re
+
+# Patterns that embed source / outlet names or datelines into article text.
+_SOURCE_PATTERNS: list[tuple[_re.Pattern, str]] = [
+    # Datelines: "CITY (Reuters) -", "CITY (AP) —", etc.
+    (_re.compile(
+        r"^[A-Z][A-Z /,]+\s*\((?:Reuters|AP|Associated Press)\)\s*[-–—]\s*",
+        _re.MULTILINE,
+    ), ""),
+    # Inline source tags: "(Reuters)", "(AP)"
+    (_re.compile(r"\((?:Reuters|AP|Associated Press)\)", _re.IGNORECASE), ""),
+    # Common fake-news outlet signatures
+    (_re.compile(r"\b21st Century Wire\b", _re.IGNORECASE), ""),
+    (_re.compile(r"\bYourNewsWire\b", _re.IGNORECASE), ""),
+    (_re.compile(r"\bNewspunch\b", _re.IGNORECASE), ""),
+    (_re.compile(r"\bInfowars\b", _re.IGNORECASE), ""),
+    (_re.compile(r"\bBreitbart(?:\s+News)?\b", _re.IGNORECASE), ""),
+    (_re.compile(r"\bNatural\s*News\b", _re.IGNORECASE), ""),
+    # "Via <Source>" at end of sentence / paragraph
+    (_re.compile(r"\bVia\s+(?:Reuters|AP|YourNewsWire|Newspunch)\b", _re.IGNORECASE), ""),
+]
+
+# Additional cleaning patterns
+_URL_PATTERN = _re.compile(r"https?://\S+|www\.\S+", _re.IGNORECASE)
+_EMAIL_PATTERN = _re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_HANDLE_PATTERN = _re.compile(r"@[A-Za-z0-9_]+")
+_BYLINE_PATTERN = _re.compile(
+    r"(?:^|\n)\s*(?:By|BY|by)\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3}\s*(?:[,\n|]|$)",
+    _re.MULTILINE,
+)
+_MULTI_SPACE = _re.compile(r"  +")
+_MULTI_NEWLINE = _re.compile(r"\n{3,}")
+
+
+def clean_text(
+    text: str,
+    strip_sources: bool = True,
+    strip_urls: bool = True,
+    strip_emails: bool = True,
+    strip_handles: bool = True,
+    strip_bylines: bool = True,
+    normalize_whitespace: bool = True,
+) -> str:
+    """Apply configurable text cleaning pipeline.
+
+    Returns the cleaned text. Each step can be toggled independently.
+    """
+    if strip_sources:
+        for pattern, repl in _SOURCE_PATTERNS:
+            text = pattern.sub(repl, text)
+
+    if strip_urls:
+        text = _URL_PATTERN.sub("", text)
+
+    if strip_emails:
+        text = _EMAIL_PATTERN.sub("", text)
+
+    if strip_handles:
+        text = _HANDLE_PATTERN.sub("", text)
+
+    if strip_bylines:
+        text = _BYLINE_PATTERN.sub(" ", text)
+
+    if normalize_whitespace:
+        text = _MULTI_SPACE.sub(" ", text)
+        text = _MULTI_NEWLINE.sub("\n\n", text)
+
+    return text.strip()
+
+
+def strip_source_tags(text: str) -> str:
+    """Remove embedded source / outlet names and datelines from *text*.
+
+    This prevents the model from using the source name as a shortcut
+    signal for its FAKE/REAL prediction.
+    """
+    return clean_text(text, strip_sources=True, strip_urls=False,
+                      strip_emails=False, strip_handles=False,
+                      strip_bylines=False, normalize_whitespace=True)
+
+
+def truncate_text(text: str, max_words: int = 400) -> str:
+    """Truncate *text* to at most *max_words* words.
+
+    Tries to cut at the last sentence-ending punctuation within the limit
+    so the text reads naturally.
+    """
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+
+    truncated = " ".join(words[:max_words])
+    last_period = max(truncated.rfind(". "), truncated.rfind(".\n"),
+                      truncated.rfind("? "), truncated.rfind("! "))
+    if last_period > len(truncated) // 2:
+        return truncated[: last_period + 1]
+    return truncated + " …"
+
+
+# ---------------------------------------------------------------------------
+# Precomputed evaluation loading
+# ---------------------------------------------------------------------------
+
+def load_precomputed_evaluation() -> dict | None:
+    """Load precomputed evaluation artifacts if available.
+
+    Returns a dict with keys: predictions, probabilities, true_labels,
+    sources, metrics, per_source_metrics, confusion_matrix, etc.
+    Returns None if no precomputed data exists.
+    """
+    path = os.path.join(PRECOMPUTED_DIR, "evaluation.json")
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_precomputed_embeddings() -> dict | None:
+    """Load precomputed embeddings if available.
+
+    Returns a dict with keys: embeddings (2D array), labels, sources,
+    predicted_labels, confidences.
+    """
+    path = os.path.join(PRECOMPUTED_DIR, "embeddings.json")
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_precomputed_interesting_articles() -> dict | None:
+    """Load precomputed interesting-article indices if available."""
+    path = os.path.join(PRECOMPUTED_DIR, "interesting_articles.json")
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
