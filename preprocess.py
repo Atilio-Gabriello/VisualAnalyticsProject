@@ -84,6 +84,20 @@ def main() -> None:
     if before != after:
         print(f"  Dropped {before - after} rows with missing text.")
 
+    # Drop rows with empty / whitespace-only text
+    before = len(combined)
+    combined = combined[combined["text"].astype(str).str.strip().astype(bool)]
+    after = len(combined)
+    if before != after:
+        print(f"  Dropped {before - after} rows with empty text.")
+
+    # Drop duplicate texts
+    before = len(combined)
+    combined = combined.drop_duplicates(subset=["text"])
+    after = len(combined)
+    if before != after:
+        print(f"  Dropped {before - after} duplicate texts.")
+
     print(f"  Combined: {len(combined):>7,} rows")
     print(f"  Label distribution:\n{combined['label'].value_counts().to_string()}")
 

@@ -126,6 +126,11 @@ def analyze_article(
         inputs["input_ids"].squeeze().tolist()
     )
 
+    fake_class_id = next(
+        (idx for idx, lbl in label_map.items() if lbl.upper() == "FAKE"),
+        0,
+    )
+
     return {
         "label": pred_label,
         "confidence": float(probs[pred_id]),
@@ -134,6 +139,8 @@ def analyze_article(
         "attentions": attentions,
         "n_layers": len(attentions),
         "n_heads": attentions[0].shape[0] if attentions else 0,
+        "pred_class_id": pred_id,
+        "fake_prob": float(probs[fake_class_id]),
     }
 
 
@@ -250,12 +257,21 @@ def compute_delta(
     orig_conf = original["confidence"]
     mod_conf = modified["confidence"]
 
-    # Compare confidence on the *original* predicted class
-    orig_class_id = original["probs"].index(orig_conf)
+    # Compare confidence on the *original* predicted class.
+    # Use stored pred_class_id (robust for chunked analysis where
+    # confidence is aggregated and may not appear in probs).
+    orig_class_id = original.get("pred_class_id")
+    if orig_class_id is None:
+        try:
+            orig_class_id = original["probs"].index(orig_conf)
+        except ValueError:
+            orig_class_id = int(np.argmax(original["probs"]))
+
     mod_conf_on_orig_class = modified["probs"][orig_class_id]
+    orig_conf_on_class = original["probs"][orig_class_id]
 
     return {
-        "delta_confidence": mod_conf_on_orig_class - orig_conf,
+        "delta_confidence": mod_conf_on_orig_class - orig_conf_on_class,
         "label_changed": original["label"] != modified["label"],
         "original_label": original["label"],
         "modified_label": modified["label"],
@@ -771,6 +787,8 @@ def analyze_article_chunked(
     # Run standard truncated analysis for attention visualization on first chunk
     truncated_result = analyze_article(text, tokenizer, model, max_length=max_length)
 
+    agg_class_id = fake_class_id if agg_label == "FAKE" else (1 - fake_class_id)
+
     return {
         "label": agg_label,
         "confidence": agg_confidence,
@@ -785,6 +803,7 @@ def analyze_article_chunked(
         "truncated": False,
         "chunk_probs": chunk_fake_probs,
         "chunk_labels": chunk_labels,
+        "pred_class_id": agg_class_id,
     }
 
 

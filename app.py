@@ -25,6 +25,7 @@ st.set_page_config(
 )
 
 import re
+import os
 import numpy as np
 import pandas as pd
 import torch
@@ -90,62 +91,34 @@ with st.sidebar:
 
     # ── Data source ──────────────────────────────────────────────────────────
     st.subheader("📂 Test Articles")
-    n_samples = st.slider("# articles to browse", 4, 50, 10)
+    n_samples = st.slider("# articles to browse", 4, 50, 15)
     seed = st.number_input("Random seed", value=1, step=1)
 
     # Source filter
     available_sources = du.get_sources("test")
-    source_filter = st.selectbox(
-        "Filter by source",
-        options=["All"] + available_sources,
-        index=0,
-        help="Show only articles from a specific dataset source.",
-    )
+    source_filter = "All"
 
-    # Article filter mode
-    filter_mode = st.selectbox(
-        "Article filter",
-        options=["All", "Low confidence", "Misclassified", "LIAR only",
-                 "Has synonyms", "Has antonyms"],
-        index=1,
-        help="Filter to interesting subsets of articles.",
-    )
-
-    # Load articles — sample a larger pool when filtering so we have enough matches
+    # Load articles — sample a large pool so we have enough after filtering
     _src = None if source_filter == "All" else source_filter
-    _pool_size = n_samples * 5 if filter_mode != "All" else n_samples
+    _pool_size = n_samples * 10
     _article_pool = du.get_random_articles_filtered(
         "test", n=_pool_size, seed=int(seed), source=_src
     )
 
-    # Apply article-level filters
-    if filter_mode == "All":
-        articles = _article_pool[:n_samples]
-    elif filter_mode == "LIAR only":
-        articles = [a for a in _article_pool if a.get("source") == "LIAR"][:n_samples]
-    elif filter_mode == "Has synonyms":
-        articles = [a for a in _article_pool if _extract_words_with_synonyms(a["text"])][:n_samples]
-    elif filter_mode == "Has antonyms":
-        articles = [a for a in _article_pool if _extract_words_with_antonyms(a["text"])][:n_samples]
-    elif filter_mode in ("Misclassified", "Low confidence"):
-        with st.spinner("Classifying articles…"):
-            for a in _article_pool:
+    # Filter to low-confidence (<95%) and LIAR articles
+    with st.spinner("Classifying articles…"):
+        for a in _article_pool:
+            if "pred_confidence" not in a:
                 pred_label, confidence = _quick_classify(a["text"])
                 a["pred_label"] = pred_label
                 a["pred_confidence"] = confidence
-        if filter_mode == "Misclassified":
-            candidates = [a for a in _article_pool if a["pred_label"] != a["label"]]
-            candidates.sort(key=lambda a: a["pred_confidence"], reverse=True)
-            articles = candidates[:n_samples]
-        else:  # Low confidence
-            candidates = [a for a in _article_pool if a["pred_confidence"] < 0.7]
-            candidates.sort(key=lambda a: a["pred_confidence"])
-            articles = candidates[:n_samples]
-    else:
-        articles = _article_pool[:n_samples]
+    articles = [
+        a for a in _article_pool
+        if a["pred_confidence"] < 0.95 or a.get("source") == "LIAR"
+    ][:n_samples]
 
     if not articles:
-        st.warning(f"No articles match filter '{filter_mode}'. Showing all.")
+        st.warning("No articles match the filter. Showing all.")
         articles = _article_pool[:n_samples]
 
     article_labels = [du.article_display_name(a) for a in articles]
@@ -212,7 +185,7 @@ with st.sidebar:
         st.session_state["result"] = None
         for key in ["masked_result", "syn_result", "ant_result",
                      "loo_words", "loo_deltas", "cum_words", "cum_probs",
-                     "cum_orig_prob"]:
+                     "cum_orig_prob", "mask_words_extra"]:
             st.session_state.pop(key, None)
         st.rerun()
 
@@ -263,12 +236,12 @@ st.divider()
 
 
 # ─── Tab layout ─────────────────────────────────────────────────────────────
-tab_info, tab_whatif, tab_synonym, tab_antonym, tab_eval = st.tabs([
+tab_eval, tab_info, tab_whatif, tab_synonym, tab_antonym = st.tabs([
+    "📈 Evaluation & Exploration",
     "📊 Model Info & Results",
     "🔬 What-If: Masking & Importance",
     "🔄 Synonym Replacement",
     "🔀 Antonym Replacement",
-    "📈 Evaluation & Exploration",
 ])
 
 
@@ -319,17 +292,15 @@ with tab_info:
                 )
             else:
                 result = mu.analyze_article(article_text, tokenizer, model)
-                fake_id = mu.get_fake_class_id(model)
-                result["fake_prob"] = result["probs"][fake_id]
                 result["n_chunks"] = 1
                 result["total_tokens"] = token_count
                 result["truncated"] = token_count > 512
-                result["chunk_probs"] = [result["probs"][fake_id]]
+                result["chunk_probs"] = [result["fake_prob"]]
                 result["chunk_labels"] = [result["label"]]
         st.session_state["result"] = result
         for key in ["masked_result", "syn_result", "ant_result",
                      "loo_words", "loo_deltas", "cum_words", "cum_probs",
-                     "cum_orig_prob"]:
+                     "cum_orig_prob", "mask_words_extra"]:
             st.session_state.pop(key, None)
         st.rerun()
 
@@ -405,11 +376,58 @@ with tab_info:
         st.markdown(html, unsafe_allow_html=True)
 
         st.divider()
-        st.subheader("Layer × Head Activity Overview")
-        st.plotly_chart(
-            vz.build_layer_head_summary(res["attentions"]),
-            use_container_width=True,
+
+        # ── Word Context Explorer (on Model Info tab) ─────────────────────────
+        st.markdown("#### 🔍 Word Context Explorer")
+        st.caption(
+            "Select an important word to see **why** the model finds it "
+            "important: its surrounding sentences (KWIC) and which other "
+            "tokens it attends to / is attended by."
         )
+
+        _info_weights = vz.aggregate_attention(
+            res["attentions"], aggregation=aggregation_mode
+        )
+        _ctx_pairs = [
+            (vz._clean_token(t), float(w))
+            for t, w in zip(res["tokens"], _info_weights)
+            if t not in ("[CLS]", "[SEP]", "<s>", "</s>", "<pad>")
+            and len(vz._clean_token(t)) >= 2
+            and not (filter_stopwords and vz._is_stopword(t))
+        ]
+        _ctx_seen: set[str] = set()
+        _ctx_words: list[str] = []
+        for tok, _ in sorted(_ctx_pairs, key=lambda p: p[1], reverse=True):
+            low = tok.lower()
+            if low not in _ctx_seen:
+                _ctx_seen.add(low)
+                _ctx_words.append(tok)
+
+        ctx_word = st.selectbox(
+            "Word to inspect",
+            options=_ctx_words[:50],
+            key="ctx_word_select",
+        )
+
+        if ctx_word:
+            st.markdown("**Keyword in Context (KWIC)**")
+            kwic_html = vz.build_kwic_html(
+                article_text, ctx_word, res["label"],
+            )
+            st.markdown(kwic_html, unsafe_allow_html=True)
+
+            ctx_chart = vz.build_token_context_chart(
+                res["tokens"],
+                res["attentions"],
+                ctx_word,
+                res["label"],
+                aggregation=aggregation_mode,
+                filter_stopwords=filter_stopwords,
+            )
+            if ctx_chart is not None:
+                st.plotly_chart(ctx_chart, use_container_width=True)
+            else:
+                st.info("Token not found in the model's tokenised input.")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -449,7 +467,7 @@ with tab_whatif:
                 use_container_width=True,
             )
 
-        # ── Importance-coloured text ──────────────────────────────────────────
+        # ── Attention-coloured text ───────────────────────────────────────────
         st.markdown("#### Attention-Coloured Text")
         if use_word_alignment:
             alignment = mu.build_word_token_alignment(article_text, tokenizer)
@@ -468,299 +486,234 @@ with tab_whatif:
 
         st.divider()
 
-        # ── Word Context Explorer ─────────────────────────────────────────────
-        st.markdown("#### 🔍 Word Context Explorer")
-        st.caption(
-            "Select an important word to see **why** the model finds it "
-            "important: its surrounding sentences (KWIC) and which other "
-            "tokens it attends to / is attended by."
-        )
+        # ── Subtabs: LOO / Cumulative  vs  Manual Masking ─────────────────────
+        sub_loo, sub_mask = st.tabs([
+            "🔎 LOO & Cumulative Masking",
+            "✏️ Manual Word Masking",
+        ])
 
-        # Build a sorted list of content words by attention weight
-        _ctx_pairs = [
-            (vz._clean_token(t), float(w))
-            for t, w in zip(orig_res["tokens"], weights)
-            if t not in ("[CLS]", "[SEP]", "<s>", "</s>", "<pad>")
-            and len(vz._clean_token(t)) >= 2
-            and not (filter_stopwords and vz._is_stopword(t))
-        ]
-        _ctx_seen: set[str] = set()
-        _ctx_words: list[str] = []
-        for tok, _ in sorted(_ctx_pairs, key=lambda p: p[1], reverse=True):
-            low = tok.lower()
-            if low not in _ctx_seen:
-                _ctx_seen.add(low)
-                _ctx_words.append(tok)
-
-        ctx_word = st.selectbox(
-            "Word to inspect",
-            options=_ctx_words[:50],
-            key="ctx_word_select",
-        )
-
-        if ctx_word:
-            # KWIC view — show the word in its original textual context
-            st.markdown("**Keyword in Context (KWIC)**")
-            kwic_html = vz.build_kwic_html(
-                article_text, ctx_word, orig_res["label"],
-            )
-            st.markdown(kwic_html, unsafe_allow_html=True)
-
-            # Bidirectional attention chart
-            ctx_chart = vz.build_token_context_chart(
-                orig_res["tokens"],
-                orig_res["attentions"],
-                ctx_word,
-                orig_res["label"],
-                aggregation=aggregation_mode,
-                filter_stopwords=filter_stopwords,
-            )
-            if ctx_chart is not None:
-                st.plotly_chart(ctx_chart, use_container_width=True)
-            else:
-                st.info("Token not found in the model's tokenised input.")
-
-        st.divider()
-
-        # ── Leave-One-Out word importance scan ───────────────────────────────
-        st.markdown("#### 🔎 Leave-One-Out (LOO) Word Importance Scan")
-        st.caption(
-            "Automatically masks each word one at a time, re-runs inference, "
-            "and measures the confidence shift — revealing which specific words "
-            "actually influence the model's decision."
-        )
-        loo_top_n = st.slider(
-            "Max words to scan", 20, 100, 40, step=10, key="loo_top_n",
-            help="Limits the scan to the N most-attended words for speed.",
-        )
-
-        if st.button("▶ Run LOO Scan", type="primary", key="loo_run"):
-            scan_words = _extract_words(article_text, exclude_stopwords=True)
-            # Prioritise by attention weight so we scan content words first
-            token_weight_map: dict[str, float] = {}
-            clean_toks = [vz._clean_token(t) for t in orig_res["tokens"]]
-            for ct, w in zip(clean_toks, weights):
-                low = ct.lower()
-                if low not in token_weight_map:
-                    token_weight_map[low] = float(w)
-            scan_words.sort(
-                key=lambda w: token_weight_map.get(w.lower(), 0), reverse=True
-            )
-            scan_words = scan_words[:loo_top_n]
-
-            orig_fake_prob = orig_res["probs"][
-                next(
-                    i for i, p in enumerate(
-                        mu._resolve_label_map(model).values()
-                    ) if p.upper() == "FAKE"
-                )
-            ]
-
-            progress = st.progress(0, text="Scanning…")
-            loo_words: list[str] = []
-            loo_deltas: list[float] = []
-            for idx, word in enumerate(scan_words):
-                masked_text = mu.mask_word(article_text, word, tokenizer)
-                if masked_text == article_text:
-                    continue  # word not actually present (regex boundary miss)
-                r = mu.analyze_article(masked_text, tokenizer, model)
-                new_fake_prob = r["probs"][
-                    next(
-                        i for i, p in enumerate(
-                            mu._resolve_label_map(model).values()
-                        ) if p.upper() == "FAKE"
-                    )
-                ]
-                loo_words.append(word)
-                loo_deltas.append(new_fake_prob - orig_fake_prob)
-                progress.progress(
-                    (idx + 1) / len(scan_words),
-                    text=f"Scanning… {idx+1}/{len(scan_words)}"
-                )
-            progress.empty()
-
-            st.session_state["loo_words"] = loo_words
-            st.session_state["loo_deltas"] = loo_deltas
-            st.rerun()
-
-        if "loo_words" in st.session_state and st.session_state["loo_words"]:
-            loo_words = st.session_state["loo_words"]
-            loo_deltas = st.session_state["loo_deltas"]
-
-            # Summary stats
-            abs_deltas = [abs(d) for d in loo_deltas]
-            max_impact = max(abs_deltas)
-            most_impactful = loo_words[abs_deltas.index(max_impact)]
-            flips = sum(
-                1 for d in loo_deltas
-                if (orig_res["label"] == "FAKE" and d < -orig_res["confidence"] + 0.5)
-                or (orig_res["label"] == "TRUE" and d > 0.5 - (1 - orig_res["confidence"]))
-            )
-
-            s1, s2, s3 = st.columns(3)
-            s1.metric("Words scanned", len(loo_words))
-            s2.metric("Most impactful word", most_impactful)
-            s3.metric("Label-flipping words", flips)
-
-            st.plotly_chart(
-                vz.build_loo_importance_bar(
-                    loo_words, loo_deltas, orig_res["label"], top_n=25
-                ),
-                use_container_width=True,
-            )
-
-            with st.expander("Full LOO results table"):
-                import pandas as pd
-                loo_df = pd.DataFrame({
-                    "Word": loo_words,
-                    "FAKE prob Δ": loo_deltas,
-                    "|Δ|": abs_deltas,
-                }).sort_values("|Δ|", ascending=False).reset_index(drop=True)
-                st.dataframe(loo_df, use_container_width=True)
-
-            # ── Cumulative masking ────────────────────────────────────────────
-            st.divider()
-            st.markdown("#### 📈 Cumulative Masking")
+        # ── Sub-tab 1: LOO + Cumulative ──────────────────────────────────────
+        with sub_loo:
+            st.markdown("#### Leave-One-Out (LOO) Word Importance Scan")
             st.caption(
-                "Progressively masks the most impactful words (from LOO) "
-                "one by one and plots the FAKE probability curve. Shows at "
-                "what point the model starts to change its mind."
+                "Automatically masks each word one at a time, re-runs inference, "
+                "and measures the confidence shift — revealing which specific words "
+                "actually influence the model's decision."
             )
-            cum_n = st.slider(
-                "Words to mask cumulatively", 5, min(30, len(loo_words)),
-                min(15, len(loo_words)), key="cum_n",
+            loo_top_n = st.slider(
+                "Max words to scan", 20, 100, 40, step=10, key="loo_top_n",
+                help="Limits the scan to the N most-attended words for speed.",
             )
 
-            if st.button("▶ Run Cumulative Masking", key="cum_run"):
-                # Sort LOO words by absolute impact descending
-                sorted_pairs = sorted(
-                    zip(loo_words, loo_deltas),
-                    key=lambda p: abs(p[1]), reverse=True,
-                )[:cum_n]
+            if st.button("▶ Run LOO Scan", type="primary", key="loo_run"):
+                scan_words = _extract_words(article_text, exclude_stopwords=True)
+                token_weight_map: dict[str, float] = {}
+                clean_toks = [vz._clean_token(t) for t in orig_res["tokens"]]
+                for ct, w in zip(clean_toks, weights):
+                    low = ct.lower()
+                    if low not in token_weight_map:
+                        token_weight_map[low] = float(w)
+                scan_words.sort(
+                    key=lambda w: token_weight_map.get(w.lower(), 0), reverse=True
+                )
+                scan_words = scan_words[:loo_top_n]
 
-                orig_fake_prob = orig_res["probs"][
-                    next(
-                        i for i, p in enumerate(
-                            mu._resolve_label_map(model).values()
-                        ) if p.upper() == "FAKE"
-                    )
-                ]
+                fake_id = mu.get_fake_class_id(model)
+                orig_fake_prob = orig_res.get("fake_prob", orig_res["probs"][fake_id])
 
-                cum_words: list[str] = []
-                cum_probs: list[float] = []
-                masked_text = article_text
-                progress = st.progress(0, text="Cumulative masking…")
-                for idx, (word, _) in enumerate(sorted_pairs):
-                    masked_text = mu.mask_word(masked_text, word, tokenizer)
+                progress = st.progress(0, text="Scanning…")
+                loo_words: list[str] = []
+                loo_deltas: list[float] = []
+                for idx, word in enumerate(scan_words):
+                    masked_text = mu.mask_word(article_text, word, tokenizer)
+                    if masked_text == article_text:
+                        continue
                     r = mu.analyze_article(masked_text, tokenizer, model)
-                    new_fake_prob = r["probs"][
-                        next(
-                            i for i, p in enumerate(
-                                mu._resolve_label_map(model).values()
-                            ) if p.upper() == "FAKE"
-                        )
-                    ]
-                    cum_words.append(word)
-                    cum_probs.append(new_fake_prob)
+                    new_fake_prob = r["fake_prob"]
+                    loo_words.append(word)
+                    loo_deltas.append(new_fake_prob - orig_fake_prob)
                     progress.progress(
-                        (idx + 1) / len(sorted_pairs),
-                        text=f"Cumulative masking… {idx+1}/{len(sorted_pairs)}"
+                        (idx + 1) / len(scan_words),
+                        text=f"Scanning… {idx+1}/{len(scan_words)}"
                     )
                 progress.empty()
-                st.session_state["cum_words"] = cum_words
-                st.session_state["cum_probs"] = cum_probs
-                st.session_state["cum_orig_prob"] = orig_fake_prob
+
+                st.session_state["loo_words"] = loo_words
+                st.session_state["loo_deltas"] = loo_deltas
                 st.rerun()
 
-            if "cum_words" in st.session_state and st.session_state["cum_words"]:
+            if "loo_words" in st.session_state and st.session_state["loo_words"]:
+                loo_words = st.session_state["loo_words"]
+                loo_deltas = st.session_state["loo_deltas"]
+
+                abs_deltas = [abs(d) for d in loo_deltas]
+                max_impact = max(abs_deltas)
+                most_impactful = loo_words[abs_deltas.index(max_impact)]
+                flips = sum(
+                    1 for d in loo_deltas
+                    if (orig_res["label"] == "FAKE" and d < -orig_res["confidence"] + 0.5)
+                    or (orig_res["label"] == "TRUE" and d > 0.5 - (1 - orig_res["confidence"]))
+                )
+
+                s1, s2, s3 = st.columns(3)
+                s1.metric("Words scanned", len(loo_words))
+                s2.metric("Most impactful word", most_impactful)
+                s3.metric("Label-flipping words", flips)
+
                 st.plotly_chart(
-                    vz.build_cumulative_masking_chart(
-                        st.session_state["cum_words"],
-                        st.session_state["cum_probs"],
-                        st.session_state["cum_orig_prob"],
+                    vz.build_loo_importance_bar(
+                        loo_words, loo_deltas, orig_res["label"], top_n=25
                     ),
                     use_container_width=True,
                 )
 
-        st.divider()
+                with st.expander("Full LOO results table"):
+                    loo_df = pd.DataFrame({
+                        "Word": loo_words,
+                        "FAKE prob Δ": loo_deltas,
+                        "|Δ|": abs_deltas,
+                    }).sort_values("|Δ|", ascending=False).reset_index(drop=True)
+                    st.dataframe(loo_df, use_container_width=True)
 
-        # ── Word masking ─────────────────────────────────────────────────────
-        st.markdown("#### Mask Words")
-        st.caption(
-            "Select words to replace with [MASK]. The model will re-classify "
-            "the masked text, revealing which words drive its decision."
-        )
-        words = _extract_words(article_text, exclude_stopwords=filter_stopwords)
-        selected_words = st.multiselect(
-            "Words to mask",
-            options=words,
-            key="mask_words_select",
-        )
+                # ── Cumulative masking ────────────────────────────────────────
+                st.divider()
+                st.markdown("#### 📈 Cumulative Masking")
+                st.caption(
+                    "Progressively masks the most impactful words (from LOO) "
+                    "one by one and plots the FAKE probability curve."
+                )
+                cum_n = st.slider(
+                    "Words to mask cumulatively", 5, min(30, len(loo_words)),
+                    min(15, len(loo_words)), key="cum_n",
+                )
 
-        if st.button("▶ Run with Masked Words", type="primary", key="mask_run"):
-            if not selected_words:
-                st.warning("Select at least one word to mask.")
-            else:
-                masked_text = article_text
-                for w in selected_words:
-                    masked_text = mu.mask_word(masked_text, w, tokenizer)
-                with st.spinner("Re-running with masked text…"):
-                    masked_result = mu.analyze_article(masked_text, tokenizer, model)
-                st.session_state["masked_result"] = masked_result
-                st.session_state["masked_text"] = masked_text
-                st.rerun()
+                if st.button("▶ Run Cumulative Masking", key="cum_run"):
+                    sorted_pairs = sorted(
+                        zip(loo_words, loo_deltas),
+                        key=lambda p: abs(p[1]), reverse=True,
+                    )[:cum_n]
 
-        # ── Masked result display ─────────────────────────────────────────────
-        if "masked_result" in st.session_state:
-            mk_res = st.session_state["masked_result"]
-            mk_delta = mu.compute_delta(orig_res, mk_res)
+                    orig_fake_prob = orig_res.get("fake_prob", orig_res["probs"][mu.get_fake_class_id(model)])
 
-            st.divider()
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Masked Prediction", mk_res["label"])
-            c2.metric("Masked Confidence", f"{mk_res['confidence']:.2%}")
-            c3.metric(
-                "Confidence Δ",
-                f"{mk_delta['delta_confidence']:+.2%}",
-                delta="Label changed ⚠️" if mk_delta["label_changed"] else "Label stable",
+                    cum_words: list[str] = []
+                    cum_probs: list[float] = []
+                    masked_text = article_text
+                    progress = st.progress(0, text="Cumulative masking…")
+                    for idx, (word, _) in enumerate(sorted_pairs):
+                        masked_text = mu.mask_word(masked_text, word, tokenizer)
+                        r = mu.analyze_article(masked_text, tokenizer, model)
+                        new_fake_prob = r["fake_prob"]
+                        cum_words.append(word)
+                        cum_probs.append(new_fake_prob)
+                        progress.progress(
+                            (idx + 1) / len(sorted_pairs),
+                            text=f"Cumulative masking… {idx+1}/{len(sorted_pairs)}"
+                        )
+                    progress.empty()
+                    st.session_state["cum_words"] = cum_words
+                    st.session_state["cum_probs"] = cum_probs
+                    st.session_state["cum_orig_prob"] = orig_fake_prob
+                    st.rerun()
+
+                if "cum_words" in st.session_state and st.session_state["cum_words"]:
+                    st.plotly_chart(
+                        vz.build_cumulative_masking_chart(
+                            st.session_state["cum_words"],
+                            st.session_state["cum_probs"],
+                            st.session_state["cum_orig_prob"],
+                        ),
+                        use_container_width=True,
+                    )
+
+        # ── Sub-tab 2: Manual word masking ────────────────────────────────────
+        with sub_mask:
+            st.markdown("#### Mask Words")
+            st.caption(
+                "Select words to replace with [MASK]. The model will re-classify "
+                "the masked text, revealing which words drive its decision."
+            )
+            words = _extract_words(article_text, exclude_stopwords=filter_stopwords)
+
+            selected_words = st.multiselect(
+                "Words to mask",
+                options=words,
+                key="mask_words_select",
             )
 
-            st.plotly_chart(
-                vz.build_delta_bar(
-                    mk_delta["original_conf"],
-                    mk_delta["modified_conf"],
-                    mk_delta["original_label"],
-                    mk_delta["modified_label"],
-                ),
-                use_container_width=True,
-            )
+            if st.button("▶ Run with Masked Words", type="primary", key="mask_run"):
+                if not selected_words:
+                    st.warning("Select at least one word to mask.")
+                else:
+                    masked_text = article_text
+                    for w in selected_words:
+                        masked_text = mu.mask_word(masked_text, w, tokenizer)
+                    with st.spinner("Re-running with masked text…"):
+                        if use_chunking and mu.get_token_count(masked_text, tokenizer) > 512:
+                            masked_result = mu.analyze_article_chunked(
+                                masked_text, tokenizer, model, aggregation=chunk_agg)
+                        else:
+                            masked_result = mu.analyze_article(masked_text, tokenizer, model)
+                    st.session_state["masked_result"] = masked_result
+                    st.session_state["masked_text"] = masked_text
+                    st.rerun()
 
-            with st.expander("Masked text sent to model"):
-                st.code(st.session_state.get("masked_text", ""), language="text")
+            # ── Masked result display ─────────────────────────────────────────
+            if "masked_result" in st.session_state:
+                mk_res = st.session_state["masked_result"]
+                mk_delta = mu.compute_delta(orig_res, mk_res)
 
-            # Side-by-side attention maps
-            with st.expander("Compare attention maps", expanded=True):
-                a_col, b_col = st.columns(2)
-                w_orig = vz.aggregate_attention(orig_res["attentions"])
-                w_mod = vz.aggregate_attention(mk_res["attentions"])
-                with a_col:
-                    st.markdown("**Original attention**")
+                st.divider()
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Masked Prediction", mk_res["label"])
+                c2.metric("Masked Confidence", f"{mk_res['confidence']:.2%}")
+                c3.metric(
+                    "Confidence Δ",
+                    f"{mk_delta['delta_confidence']:+.2%}",
+                    delta="Label changed ⚠️" if mk_delta["label_changed"] else "Label stable",
+                )
+
+                st.plotly_chart(
+                    vz.build_delta_bar(
+                        mk_delta["original_conf"],
+                        mk_delta["modified_conf"],
+                        mk_delta["original_label"],
+                        mk_delta["modified_label"],
+                    ),
+                    use_container_width=True,
+                )
+
+                with st.expander("Text diff (changes highlighted)", expanded=True):
                     st.markdown(
-                        vz.build_attention_html(
-                            orig_res["tokens"], w_orig, orig_res["label"],
-                            dim_stopwords=filter_stopwords,
+                        vz.build_diff_html(
+                            article_text,
+                            st.session_state.get("masked_text", ""),
                         ),
                         unsafe_allow_html=True,
                     )
-                with b_col:
-                    st.markdown("**Masked attention**")
-                    st.markdown(
-                        vz.build_attention_html(
-                            mk_res["tokens"], w_mod, mk_res["label"],
-                            dim_stopwords=filter_stopwords,
-                        ),
-                        unsafe_allow_html=True,
-                    )
+
+                # Side-by-side attention maps
+                with st.expander("Compare attention maps", expanded=True):
+                    a_col, b_col = st.columns(2)
+                    w_orig = vz.aggregate_attention(orig_res["attentions"])
+                    w_mod = vz.aggregate_attention(mk_res["attentions"])
+                    with a_col:
+                        st.markdown("**Original attention**")
+                        st.markdown(
+                            vz.build_attention_html(
+                                orig_res["tokens"], w_orig, orig_res["label"],
+                                dim_stopwords=filter_stopwords,
+                            ),
+                            unsafe_allow_html=True,
+                        )
+                    with b_col:
+                        st.markdown("**Masked attention**")
+                        st.markdown(
+                            vz.build_attention_html(
+                                mk_res["tokens"], w_mod, mk_res["label"],
+                                dim_stopwords=filter_stopwords,
+                            ),
+                            unsafe_allow_html=True,
+                        )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -831,7 +784,11 @@ with tab_synonym:
                 if st.button("▶ Replace & Re-run", type="primary", key="syn_run"):
                     new_text = mu.substitute_synonym(article_text, syn_target, syn_choice)
                     with st.spinner("Re-running with synonym…"):
-                        syn_result = mu.analyze_article(new_text, tokenizer, model)
+                        if use_chunking and mu.get_token_count(new_text, tokenizer) > 512:
+                            syn_result = mu.analyze_article_chunked(
+                                new_text, tokenizer, model, aggregation=chunk_agg)
+                        else:
+                            syn_result = mu.analyze_article(new_text, tokenizer, model)
                     st.session_state["syn_result"] = syn_result
                     st.session_state["syn_text"] = new_text
                     st.session_state["syn_word_used"] = syn_target
@@ -873,8 +830,14 @@ with tab_synonym:
                 use_container_width=True,
             )
 
-            with st.expander("Modified text"):
-                st.code(st.session_state.get("syn_text", ""), language="text")
+            with st.expander("Text diff (changes highlighted)", expanded=True):
+                st.markdown(
+                    vz.build_diff_html(
+                        article_text,
+                        st.session_state.get("syn_text", ""),
+                    ),
+                    unsafe_allow_html=True,
+                )
 
             # Side-by-side attention
             with st.expander("Compare attention maps", expanded=True):
@@ -969,7 +932,11 @@ with tab_antonym:
                 if st.button("▶ Replace & Re-run", type="primary", key="ant_run"):
                     new_text = mu.substitute_synonym(article_text, ant_target, ant_choice)
                     with st.spinner("Re-running with antonym…"):
-                        ant_result = mu.analyze_article(new_text, tokenizer, model)
+                        if use_chunking and mu.get_token_count(new_text, tokenizer) > 512:
+                            ant_result = mu.analyze_article_chunked(
+                                new_text, tokenizer, model, aggregation=chunk_agg)
+                        else:
+                            ant_result = mu.analyze_article(new_text, tokenizer, model)
                     st.session_state["ant_result"] = ant_result
                     st.session_state["ant_text"] = new_text
                     st.session_state["ant_word_used"] = ant_target
@@ -1008,8 +975,14 @@ with tab_antonym:
                 use_container_width=True,
             )
 
-            with st.expander("Modified text"):
-                st.code(st.session_state.get("ant_text", ""), language="text")
+            with st.expander("Text diff (changes highlighted)", expanded=True):
+                st.markdown(
+                    vz.build_diff_html(
+                        article_text,
+                        st.session_state.get("ant_text", ""),
+                    ),
+                    unsafe_allow_html=True,
+                )
 
             # Side-by-side attention
             with st.expander("Compare attention maps", expanded=True):
@@ -1166,38 +1139,6 @@ with tab_eval:
                 l2.metric("LIAR F1", f"{liar_metrics['f1']:.2%}")
                 l3.metric("LIAR REAL samples", liar_metrics.get("n_real", 0))
                 l4.metric("LIAR FAKE samples", liar_metrics.get("n_fake", 0))
-
-        # ── FP/FN examples ────────────────────────────────────────────────────
-        st.divider()
-        st.markdown("#### Error Examples")
-        error_type = st.radio(
-            "Show examples of:",
-            ["False Positives (REAL→FAKE)", "False Negatives (FAKE→REAL)"],
-            key="eval_error_type",
-            horizontal=True,
-        )
-
-        if error_type.startswith("False Positive"):
-            err_indices = eval_data.get("fp_indices", [])
-        else:
-            err_indices = eval_data.get("fn_indices", [])
-
-        if not err_indices:
-            st.info("No errors of this type found.")
-        else:
-            n_show = min(5, len(err_indices))
-            st.caption(f"Showing {n_show} of {len(err_indices)} errors.")
-            for idx in err_indices[:n_show]:
-                preview = eval_data["texts_preview"][idx]
-                true_lbl = "REAL" if eval_data["true_labels"][idx] == 0 else "FAKE"
-                pred_lbl = "FAKE" if eval_data["predictions"][idx] == 1 else "REAL"
-                conf = eval_data["confidences"][idx]
-                src = eval_data["sources"][idx] or "unknown"
-                with st.expander(
-                    f"[{src}] True={true_lbl} → Pred={pred_lbl} "
-                    f"(conf={conf:.1%})"
-                ):
-                    st.text(preview)
 
     # ── Embedding Explorer ────────────────────────────────────────────────────
     st.divider()

@@ -1061,3 +1061,58 @@ def build_chunk_probs_chart(
         margin=dict(l=60, r=20, t=60, b=50),
     )
     return fig
+
+
+# ---------------------------------------------------------------------------
+# 18.  Inline diff HTML for text comparison
+# ---------------------------------------------------------------------------
+def build_diff_html(original: str, modified: str) -> str:
+    """Build HTML showing inline diff between original and modified text.
+
+    Changed words are highlighted: red strikethrough for removed,
+    green bold for added/replaced.
+    """
+    import difflib
+
+    orig_words = original.split()
+    mod_words = modified.split()
+
+    sm = difflib.SequenceMatcher(None, orig_words, mod_words)
+    parts: list[str] = []
+
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            parts.append(_html_escape(" ".join(orig_words[i1:i2])))
+        elif op == "replace":
+            old = _html_escape(" ".join(orig_words[i1:i2]))
+            new = _html_escape(" ".join(mod_words[j1:j2]))
+            parts.append(
+                f'<span style="text-decoration:line-through;'
+                f'padding:2px 4px;border-radius:3px;color:#e74c3c;font-weight:600;">{old}</span> '
+                f'<span style="padding:2px 4px;border-radius:3px;'
+                f'color:#27ae60;font-weight:700;text-decoration:underline;">{new}</span>'
+            )
+        elif op == "delete":
+            old = _html_escape(" ".join(orig_words[i1:i2]))
+            parts.append(
+                f'<span style="text-decoration:line-through;'
+                f'padding:2px 4px;border-radius:3px;color:#e74c3c;font-weight:600;">{old}</span>'
+            )
+        elif op == "insert":
+            new = _html_escape(" ".join(mod_words[j1:j2]))
+            parts.append(
+                f'<span style="padding:2px 4px;border-radius:3px;'
+                f'color:#27ae60;font-weight:700;text-decoration:underline;">{new}</span>'
+            )
+
+    body = " ".join(parts)
+    return (
+        '<div style="line-height:1.8;font-family:Georgia,serif;padding:12px;'
+        'border-radius:6px;border:1px solid #555;font-size:14px;">'
+        + body + '</div>'
+    )
+
+
+def _html_escape(text: str) -> str:
+    """Escape HTML special characters."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
